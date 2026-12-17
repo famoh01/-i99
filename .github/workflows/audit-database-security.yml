@@ -1,0 +1,203 @@
+name: Audit original game database security
+
+on:
+  push:
+    branches:
+      - arena/cb76231a-i99
+    paths:
+      - .github/workflows/audit-database-security.yml
+      - .github/scripts/database_audit.py
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  audit:
+    name: Rebuild verified archive and audit source statically
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: lastchaos-nina-classic-50142218470
+      EXPECTED_SIZE: '11233809147'
+      EXPECTED_SHA256: 3ce1c20135f2c4dc2262375cc9e22dfb6d40f30b599447b4ef696e0ae161b0a0
+    steps:
+      - name: Checkout audit tooling
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install static analysis and archive tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full
+          python -m pip install --disable-pip-version-check --quiet semgrep
+
+      - name: Verify draft release and download checksummed parts
+        id: archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/meta" "$RUNNER_TEMP/part"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets > "$RUNNER_TEMP/meta/release.json"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern transfer-manifest.txt --dir "$RUNNER_TEMP/meta"
+          python - "$RUNNER_TEMP/meta" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          rel=json.loads((root/'release.json').read_text())
+          text=(root/'transfer-manifest.txt').read_text()
+          size=re.search(r'^Original size: (\d+) bytes$', text, re.M)
+          sha=re.search(r'^Original SHA-256: ([0-9a-f]{64})$', text, re.M)
+          rows=re.findall(r'^(LastChaos-Nina-classic\.rar\.part\d+) \| (\d+) \| ([0-9a-f]{64})$', text, re.M)
+          if not rel.get('isDraft') or not size or not sha or len(rows)!=21:
+              raise SystemExit('The expected unpublished 21-part release manifest was not verified.')
+          if int(size.group(1))!=11233809147 or sha.group(1)!='3ce1c20135f2c4dc2262375cc9e22dfb6d40f30b599447b4ef696e0ae161b0a0':
+              raise SystemExit('Manifest checksum/size differs from the Phase 3 verified original.')
+          assets={a['name']:a['size'] for a in rel['assets']}
+          if sum(int(r[1]) for r in rows)!=11233809147:
+              raise SystemExit('Part sizes do not total the original archive size.')
+          for n,s,_ in rows:
+              if assets.get(n)!=int(s): raise SystemExit(f'Release size mismatch for {n}')
+          (root/'parts.tsv').write_text(''.join('\t'.join(r)+'\n' for r in rows))
+          print('Verified draft release metadata and 21 part sizes.')
+          PY
+
+      - name: Reassemble and verify original archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          avail="$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n1 | tr -d ' ')"
+          need=$((11233809147 + 536870912 + 536870912))
+          if (( avail < need )); then echo "Insufficient runner disk space; no parts downloaded."; exit 1; fi
+          archive="$RUNNER_TEMP/LastChaos Nina classic.rar"
+          : > "$archive"
+          while IFS=$'\t' read -r name size sha; do
+            [[ -n "$name" ]] || continue
+            rm -f "$RUNNER_TEMP/part/$name"
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$RUNNER_TEMP/part"
+            f="$RUNNER_TEMP/part/$name"
+            [[ "$(stat -c '%s' "$f")" == "$size" ]]
+            [[ "$(sha256sum "$f" | awk '{print $1}')" == "$sha" ]]
+            cat "$f" >> "$archive"
+            rm -f "$f"
+          done < "$RUNNER_TEMP/meta/parts.tsv"
+          [[ "$(stat -c '%s' "$archive")" == "$EXPECTED_SIZE" ]]
+          [[ "$(sha256sum "$archive" | awk '{print $1}')" == "$EXPECTED_SHA256" ]]
+          7z t "$archive" > "$RUNNER_TEMP/archive-integrity.log" 2>&1
+          echo "Original RAR reassembled, checksummed, and integrity-tested."
+
+      - name: Preflight candidate extraction paths and disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/LastChaos Nina classic.rar"
+          7z l -slt "$archive" > "$RUNNER_TEMP/archive-technical-list.txt"
+          python - "$RUNNER_TEMP/archive-technical-list.txt" "$RUNNER_TEMP/audit-preflight.json" <<'PY'
+          import json, ntpath, re, sys
+          from pathlib import PurePosixPath
+          from pathlib import Path
+          wanted=set('c cc cpp cxx h hh hpp hxx cs java js jsx ts tsx py php phtml go rb rs lua pl pm vb aspx asp jsp sql prc proc pks pkb sh bat ps1 inc def rc mak cmake ini cfg conf config xml json properties yaml yml toml env txt'.split())
+          blocks=re.split(r'(?m)^-{5,}\s*$', Path(sys.argv[1]).read_text(errors='replace'))
+          total=0; count=0; unsafe=[]; links=[]
+          for block in blocks:
+              fields={}
+              for line in block.splitlines():
+                  if ' = ' in line:
+                      k,v=line.split(' = ',1); fields[k.strip()]=v.strip()
+              path=fields.get('Path')
+              if not path or 'Size' not in fields or fields.get('Folder')=='+': continue
+              if PurePosixPath(path.replace('\\','/')).suffix.lower().lstrip('.') not in wanted: continue
+              p=PurePosixPath(path.replace('\\','/'))
+              if p.is_absolute() or '..' in p.parts or ntpath.splitdrive(path)[0]: unsafe.append(path)
+              if 'Symbolic Link' in fields or 'Hard Link' in fields: links.append(path)
+              try: total+=int(fields['Size']); count+=1
+              except ValueError: pass
+          if not count: raise SystemExit('No candidate source/config files matched extraction scope.')
+          if unsafe or links: raise SystemExit(f'Unsafe candidate archive entries found (paths={len(unsafe)}, links={len(links)}); no extraction performed.')
+          Path(sys.argv[2]).write_text(json.dumps({'file_count':count,'expanded_bytes':total},indent=2))
+          print(f'Candidate files: {count}; expected expanded bytes: {total}; unsafe paths/symlinks: 0.')
+          PY
+          expected="$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["expanded_bytes"])' "$RUNNER_TEMP/audit-preflight.json")"
+          available="$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -d ' ')"
+          if (( available < expected + 536870912 )); then echo "Insufficient free space for candidate files plus 512 MiB safety margin; extraction prohibited."; exit 1; fi
+
+      - name: Extract source, SQL, and text configuration only
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/audit-source"
+          mkdir -p "$out"
+          extensions=(c cc cpp cxx h hh hpp hxx cs java js jsx ts tsx py php phtml go rb rs lua pl pm vb aspx asp jsp sql prc proc pks pkb sh bat ps1 inc def rc mak cmake ini cfg conf config xml json properties yaml yml toml env txt)
+          includes=()
+          for ext in "${extensions[@]}"; do includes+=("-ir!*.$ext"); done
+          7z x "$RUNNER_TEMP/LastChaos Nina classic.rar" -o"$out" -y -bso0 -bsp0 "${includes[@]}" > "$RUNNER_TEMP/source-extract.log" 2>&1
+          count="$(find "$out" -type f | wc -l | tr -d ' ')"
+          echo "Extracted $count candidate source/config text files. Binary assets and database/dump files were not extracted for this audit."
+          echo "AUDIT_FILE_COUNT=$count" >> "$GITHUB_ENV"
+
+      - name: Run Semgrep SQL injection static rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          semgrep scan --config p/sql-injection --json --quiet "$RUNNER_TEMP/audit-source" > "$RUNNER_TEMP/semgrep.json" 2> "$RUNNER_TEMP/semgrep.stderr"
+          code=$?
+          set -e
+          test -s "$RUNNER_TEMP/semgrep.json"
+          echo "$code" > "$RUNNER_TEMP/semgrep.exit"
+          echo "Semgrep completed with exit code $code; matches are review candidates, not automatic proof of exploitability."
+
+      - name: Generate four audit reports
+        shell: bash
+        env:
+          SOURCE_ROOT: ${{ runner.temp }}/audit-source
+          REPORT_ROOT: ${{ runner.temp }}/audit-reports
+          SEMGREP_JSON: ${{ runner.temp }}/semgrep.json
+          SEMGREP_EXIT: ${{ runner.temp }}/semgrep.exit
+        run: python .github/scripts/database_audit.py
+
+      - name: Publish reports to unpublished draft release
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" \
+            "$RUNNER_TEMP/audit-reports/SQL_INJECTION_REPORT.md" \
+            "$RUNNER_TEMP/audit-reports/DATABASE_SECURITY_REPORT.md" \
+            "$RUNNER_TEMP/audit-reports/VULNERABLE_QUERIES.csv" \
+            "$RUNNER_TEMP/audit-reports/SECURITY_FIX_RECOMMENDATIONS.md" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Publish sanitized audit status to branch
+        uses: actions/github-script@v7
+        env:
+          REPORT_PATH: ${{ runner.temp }}/audit-reports/SQL_INJECTION_REPORT.md
+          DB_REPORT_PATH: ${{ runner.temp }}/audit-reports/DATABASE_SECURITY_REPORT.md
+          CSV_PATH: ${{ runner.temp }}/audit-reports/VULNERABLE_QUERIES.csv
+          RECOMMENDATIONS_PATH: ${{ runner.temp }}/audit-reports/SECURITY_FIX_RECOMMENDATIONS.md
+        with:
+          script: |
+            const fs = require('fs');
+            const paths = [
+              ['security-reports/SQL_INJECTION_REPORT.md', process.env.REPORT_PATH],
+              ['security-reports/DATABASE_SECURITY_REPORT.md', process.env.DB_REPORT_PATH],
+              ['security-reports/VULNERABLE_QUERIES.csv', process.env.CSV_PATH],
+              ['security-reports/SECURITY_FIX_RECOMMENDATIONS.md', process.env.RECOMMENDATIONS_PATH],
+            ];
+            const branch = context.ref.replace(/^refs\/heads\//, '');
+            for (const [path, file] of paths) {
+              const content = fs.readFileSync(file, 'utf8');
+              let sha;
+              try {
+                const current = await github.rest.repos.getContent({owner:context.repo.owner,repo:context.repo.repo,path,ref:branch});
+                if (Array.isArray(current.data)) throw new Error('Expected a file');
+                sha = current.data.sha;
+              } catch (error) { if (error.status !== 404) throw error; }
+              await github.rest.repos.createOrUpdateFileContents({
+                owner:context.repo.owner, repo:context.repo.repo, path,
+                message:'Publish Phase 4 database security audit report',
+                content:Buffer.from(content,'utf8').toString('base64'), branch,
+                ...(sha ? {sha} : {}),
+              });
+            }
