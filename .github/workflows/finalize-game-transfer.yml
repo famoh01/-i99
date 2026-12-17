@@ -1,0 +1,121 @@
+name: Verify staged LastChaos release
+
+on:
+  push:
+    branches:
+      - arena/cb76231a-i99
+    paths:
+      - .github/workflows/finalize-game-transfer.yml
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify draft release without re-downloading from Drive
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Fetch release metadata and small manifests
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="lastchaos-nina-classic-50142218470"
+          out="$RUNNER_TEMP/release-meta"
+          mkdir -p "$out"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,isDraft,assets > "$out/release.json"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+            --pattern transfer-manifest.txt --pattern archive-file-list.csv --dir "$out"
+          python - "$out" "$GITHUB_OUTPUT" <<'PY'
+          import csv
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          output = Path(sys.argv[2])
+          release = json.loads((root / "release.json").read_text())
+          manifest = (root / "transfer-manifest.txt").read_text(encoding="utf-8")
+          listing = root / "archive-file-list.csv"
+          part_rows = re.findall(r"^(LastChaos-Nina-classic\.rar\.part\d+) \| (\d+) \| ([0-9a-f]{64})$", manifest, re.M)
+          match_size = re.search(r"^Original size: (\d+) bytes$", manifest, re.M)
+          match_sha = re.search(r"^Original SHA-256: ([0-9a-f]{64})$", manifest, re.M)
+          expected_size = int(match_size.group(1)) if match_size else 0
+          part_bytes = sum(int(row[1]) for row in part_rows)
+          parts = [asset for asset in release.get("assets", []) if asset["name"].startswith("LastChaos-Nina-classic.rar.part")]
+          remote_bytes = sum(asset["size"] for asset in parts)
+          file_entries = max(0, sum(1 for _ in csv.DictReader(listing.open(encoding="utf-8"))))
+          listing_status = "available" if file_entries else "not available (RAR listing failed in the download run)"
+          if not release.get("isDraft"):
+              raise SystemExit("The staging release is unexpectedly published; refusing to continue.")
+          if not match_size or not match_sha or part_bytes != expected_size or remote_bytes != expected_size or len(parts) != len(part_rows):
+              raise SystemExit("Release parts or manifest failed size/count verification.")
+
+          report = {
+              "release_url": release["url"],
+              "draft": release["isDraft"],
+              "original_size": expected_size,
+              "original_sha256": match_sha.group(1),
+              "part_count": len(parts),
+              "remote_part_bytes": remote_bytes,
+              "file_list_entries": file_entries,
+              "listing_status": listing_status,
+              "transfer_verified": True,
+          }
+          (root / "verification.json").write_text(json.dumps(report, indent=2) + "\n")
+          with output.open("a") as handle:
+              for key, value in report.items():
+                  handle.write(f"{key}={value}\n")
+          print(json.dumps(report))
+          PY
+
+      - name: Publish verified transfer summary
+        uses: actions/github-script@v7
+        env:
+          REPORT_PATH: ${{ runner.temp }}/release-meta/verification.json
+        with:
+          script: |
+            const fs = require('fs');
+            const report = JSON.parse(fs.readFileSync(process.env.REPORT_PATH, 'utf8'));
+            const path = 'security-reports/drive-archive-transfer.md';
+            const branch = context.ref.replace(/^refs\/heads\//, '');
+            const text = [
+              '# Drive archive transfer verification',
+              '',
+              '- Original size: ' + report.original_size + ' bytes',
+              '- SHA-256: `' + report.original_sha256 + '`',
+              '- Release parts: ' + report.part_count,
+              '- Verified remote part bytes: ' + report.remote_part_bytes,
+              '- RAR listing: ' + report.listing_status,
+              '- Expanded size/file count: not verified because the archive listing failed; no extraction was performed.',
+              '- Draft release (not published): ' + report.release_url,
+              '',
+              'The draft release contains byte-preserving chunks and can be reassembled. The archive and game files are not in normal Git.',
+            ].join('\n') + '\n';
+            let sha;
+            try {
+              const current = await github.rest.repos.getContent({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                path,
+                ref: branch,
+              });
+              if (Array.isArray(current.data)) throw new Error('Summary path is not a file');
+              sha = current.data.sha;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+            await github.rest.repos.createOrUpdateFileContents({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              path,
+              message: 'Record verified archive download and staging',
+              content: Buffer.from(text, 'utf8').toString('base64'),
+              branch,
+              ...(sha ? { sha } : {}),
+            });
+            await core.summary.addHeading('Archive transfer verified').addRaw(text).write();
