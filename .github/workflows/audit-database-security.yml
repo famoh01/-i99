@@ -32,7 +32,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq p7zip-full
-          python -m pip install --disable-pip-version-check --quiet semgrep
+          python -m pip install --disable-pip-version-check --quiet semgrep rarfile
 
       - name: Verify draft release and download checksummed parts
         id: archive
@@ -93,27 +93,20 @@ jobs:
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/LastChaos Nina classic.rar"
-          7z l -slt "$archive" > "$RUNNER_TEMP/archive-technical-list.txt"
-          python - "$RUNNER_TEMP/archive-technical-list.txt" "$RUNNER_TEMP/audit-preflight.json" <<'PY'
-          import json, ntpath, re, sys
-          from pathlib import PurePosixPath
-          from pathlib import Path
+          python - "$archive" "$RUNNER_TEMP/audit-preflight.json" <<'PY'
+          import json, ntpath, sys
+          from pathlib import Path, PurePosixPath
+          import rarfile
           wanted=set('c cc cpp cxx h hh hpp hxx cs java js jsx ts tsx py php phtml go rb rs lua pl pm vb aspx asp jsp sql prc proc pks pkb sh bat ps1 inc def rc mak cmake ini cfg conf config xml json properties yaml yml toml env txt'.split())
-          blocks=re.split(r'(?m)^-{5,}\s*$', Path(sys.argv[1]).read_text(errors='replace'))
           total=0; count=0; unsafe=[]; links=[]
-          for block in blocks:
-              fields={}
-              for line in block.splitlines():
-                  if ' = ' in line:
-                      k,v=line.split(' = ',1); fields[k.strip()]=v.strip()
-              path=fields.get('Path')
-              if not path or 'Size' not in fields or fields.get('Folder')=='+': continue
-              if PurePosixPath(path.replace('\\','/')).suffix.lower().lstrip('.') not in wanted: continue
-              p=PurePosixPath(path.replace('\\','/'))
-              if p.is_absolute() or '..' in p.parts or ntpath.splitdrive(path)[0]: unsafe.append(path)
-              if 'Symbolic Link' in fields or 'Hard Link' in fields: links.append(path)
-              try: total+=int(fields['Size']); count+=1
-              except ValueError: pass
+          with rarfile.RarFile(sys.argv[1]) as archive_file:
+              for info in archive_file.infolist():
+                  path=info.filename
+                  if info.is_dir() or PurePosixPath(path.replace('\\','/')).suffix.lower().lstrip('.') not in wanted: continue
+                  p=PurePosixPath(path.replace('\\','/'))
+                  if p.is_absolute() or '..' in p.parts or ntpath.splitdrive(path)[0]: unsafe.append(path)
+                  if info.is_symlink() or getattr(info, 'file_redir', None): links.append(path)
+                  total+=int(info.file_size or 0); count+=1
           if not count: raise SystemExit('No candidate source/config files matched extraction scope.')
           if unsafe or links: raise SystemExit(f'Unsafe candidate archive entries found (paths={len(unsafe)}, links={len(links)}); no extraction performed.')
           Path(sys.argv[2]).write_text(json.dumps({'file_count':count,'expanded_bytes':total},indent=2))
