@@ -1,0 +1,308 @@
+name: Download and stage LastChaos archive
+
+on:
+  push:
+    branches:
+      - arena/cb76231a-i99
+    paths:
+      - .github/workflows/download-game-archive.yml
+
+permissions:
+  contents: write
+
+jobs:
+  transfer:
+    name: Download, inspect, and stage original archive
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Check Drive access secret
+        id: preflight
+        env:
+          DRIVE_FILE_ID: ${{ secrets.DRIVE_FILE_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${DRIVE_FILE_ID:-}" ]]; then
+            echo "Repository secret DRIVE_FILE_ID is not configured. No download started."
+            exit 1
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install minimal tools
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full
+          python -m pip install --disable-pip-version-check --quiet gdown
+
+      - name: Check disk space before download
+        shell: bash
+        run: |
+          set -euo pipefail
+          available_bytes="$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -d ' ')"
+          archive_bytes=11233809147
+          chunk_bytes=536870912
+          safety_bytes=268435456
+          required_bytes=$((archive_bytes + chunk_bytes + safety_bytes))
+          echo "Available bytes: $available_bytes"
+          echo "Required bytes for archive, one 512 MiB upload chunk, and safety margin: $required_bytes"
+          if (( available_bytes < required_bytes )); then
+            echo "Insufficient runner storage; download was not started."
+            exit 1
+          fi
+
+      - name: Download original RAR with progress and retries
+        id: download
+        env:
+          DRIVE_FILE_ID: ${{ secrets.DRIVE_FILE_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/LastChaos Nina classic.rar"
+          python -m gdown "$DRIVE_FILE_ID" --output "$archive" --continue --retries 3
+          actual_bytes="$(stat -c '%s' "$archive")"
+          expected_bytes=11233809147
+          if [[ "$actual_bytes" -ne "$expected_bytes" ]]; then
+            echo "Downloaded size mismatch: expected $expected_bytes bytes, got $actual_bytes."
+            exit 1
+          fi
+          sha256="$(sha256sum "$archive" | awk '{print $1}')"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "size=$actual_bytes" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "Download verified: $actual_bytes bytes; SHA-256 $sha256"
+
+      - name: Inspect RAR listing without extracting
+        id: inspect
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/LastChaos Nina classic.rar"
+          listing="$RUNNER_TEMP/rar-listing.txt"
+          csv="$RUNNER_TEMP/archive-file-list.csv"
+          if ! 7z l -slt -sccUTF-8 "$archive" > "$listing" 2> "$RUNNER_TEMP/7z-listing.stderr"; then
+            echo "7-Zip could not list the archive; it may be corrupt or unsupported."
+            exit 1
+          fi
+          python - "$listing" "$csv" "$RUNNER_TEMP/archive-stats.json" <<'PY'
+          import csv
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          listing_path, csv_path, stats_path = map(Path, sys.argv[1:])
+          text = listing_path.read_text(encoding="utf-8", errors="replace")
+          blocks = re.split(r"(?m)^-{5,}\s*$", text)
+          source_exts = {
+              ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
+              ".cs", ".java", ".js", ".jsx", ".ts", ".tsx", ".py", ".php",
+              ".phtml", ".go", ".rb", ".rs", ".lua", ".pl", ".pm", ".vb",
+              ".aspx", ".asp", ".jsp", ".sql", ".sh", ".bat", ".ps1",
+          }
+          archive_info = {}
+          entries = []
+          for block_index, block in enumerate(blocks):
+              fields = {}
+              for line in block.splitlines():
+                  if " = " in line:
+                      key, value = line.split(" = ", 1)
+                      fields[key.strip()] = value.strip()
+              if block_index == 1:
+                  archive_info = fields
+              if "Path" not in fields or "Size" not in fields or fields.get("Folder") == "+":
+                  continue
+              try:
+                  size = int(fields["Size"])
+              except ValueError:
+                  continue
+              path = fields["Path"]
+              ext = Path(path).suffix.lower()
+              category = "source" if ext in source_exts else "assets_or_other"
+              entries.append((path, size, category, ext))
+
+          if not entries:
+              raise SystemExit("No file entries with sizes were parsed from the RAR listing.")
+
+          total_bytes = sum(item[1] for item in entries)
+          source_files = sum(item[2] == "source" for item in entries)
+          source_bytes = sum(item[1] for item in entries if item[2] == "source")
+          solid_value = archive_info.get("Solid", "unknown").lower()
+          solid = "yes" if solid_value in {"+", "true", "yes"} else (
+              "no" if solid_value in {"-", "false", "no"} else "unknown"
+          )
+
+          with csv_path.open("w", newline="", encoding="utf-8") as handle:
+              writer = csv.writer(handle)
+              writer.writerow(["path", "unpacked_bytes", "category", "extension"])
+              writer.writerows(entries)
+
+          stats = {
+              "archive_type": archive_info.get("Type", "unknown"),
+              "solid": solid,
+              "file_count": len(entries),
+              "expanded_bytes": total_bytes,
+              "source_file_count_heuristic": source_files,
+              "source_bytes_heuristic": source_bytes,
+              "assets_or_other_file_count": len(entries) - source_files,
+              "assets_or_other_bytes": total_bytes - source_bytes,
+          }
+          stats_path.write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(stats))
+          PY
+          stats="$RUNNER_TEMP/archive-stats.json"
+          echo "archive_type=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["archive_type"])' "$stats")" >> "$GITHUB_OUTPUT"
+          echo "solid=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["solid"])' "$stats")" >> "$GITHUB_OUTPUT"
+          echo "file_count=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["file_count"])' "$stats")" >> "$GITHUB_OUTPUT"
+          echo "expanded_bytes=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["expanded_bytes"])' "$stats")" >> "$GITHUB_OUTPUT"
+          echo "source_count=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["source_file_count_heuristic"])' "$stats")" >> "$GITHUB_OUTPUT"
+
+      - name: Create private draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="lastchaos-nina-classic-${GITHUB_RUN_ID}"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
+          Draft-only staging of the original Drive archive, split into byte-preserving parts below GitHub's per-asset size limit.
+          This release is intentionally not published. Reassemble the parts in lexical order to recover the original RAR.
+          EOF
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft \
+              --title "LastChaos Nina classic archive (staged parts)" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" --target "$GITHUB_SHA"
+          fi
+
+      - name: Upload byte-preserving parts and private manifest
+        id: upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/LastChaos Nina classic.rar"
+          tag="lastchaos-nina-classic-${GITHUB_RUN_ID}"
+          chunk_bytes=536870912
+          archive_bytes="$(stat -c '%s' "$archive")"
+          archive_sha="$(sha256sum "$archive" | awk '{print $1}')"
+          manifest="$RUNNER_TEMP/transfer-manifest.txt"
+          {
+            echo "Original name: LastChaos Nina classic.rar"
+            echo "Original size: $archive_bytes bytes"
+            echo "Original SHA-256: $archive_sha"
+            echo "Parts are byte-preserving and must be concatenated in ascending part number."
+            echo "Reassemble: cat LastChaos-Nina-classic.rar.part* > 'LastChaos Nina classic.rar'"
+            echo
+            echo "Part name | bytes | SHA-256"
+          } > "$manifest"
+          offset=0
+          index=1
+          while (( offset < archive_bytes )); do
+            remaining=$((archive_bytes - offset))
+            count=$chunk_bytes
+            if (( remaining < count )); then count=$remaining; fi
+            part="$RUNNER_TEMP/LastChaos-Nina-classic.rar.part$(printf '%03d' "$index")"
+            dd if="$archive" of="$part" iflag=skip_bytes,count_bytes skip="$offset" count="$count" bs=4M status=none
+            part_size="$(stat -c '%s' "$part")"
+            if [[ "$part_size" -ne "$count" ]]; then
+              echo "Part size mismatch at part $index."
+              exit 1
+            fi
+            part_sha="$(sha256sum "$part" | awk '{print $1}')"
+            part_name="$(basename "$part")"
+            echo "$part_name | $part_size | $part_sha" >> "$manifest"
+            gh release upload "$tag" "$part" --repo "$GITHUB_REPOSITORY" --clobber
+            rm -f "$part"
+            offset=$((offset + count))
+            index=$((index + 1))
+          done
+          gh release upload "$tag" "$RUNNER_TEMP/archive-file-list.csv" "$manifest" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "archive_size=$archive_bytes" >> "$GITHUB_OUTPUT"
+          echo "archive_sha256=$archive_sha" >> "$GITHUB_OUTPUT"
+          echo "part_count=$((index - 1))" >> "$GITHUB_OUTPUT"
+
+      - name: Verify staged release asset sizes
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="lastchaos-nina-classic-${GITHUB_RUN_ID}"
+          release_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.id')"
+          expected_bytes=11233809147
+          asset_stats="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
+            --jq '[.[] | select(.name | startswith("LastChaos-Nina-classic.rar.part")) | .size] | {count:length,total:(add // 0)}')"
+          actual_count="$(python -c 'import json,sys;print(json.loads(sys.argv[1])["count"])' "$asset_stats")"
+          actual_bytes="$(python -c 'import json,sys;print(json.loads(sys.argv[1])["total"])' "$asset_stats")"
+          expected_parts=$(((expected_bytes + 536870911) / 536870912))
+          if [[ "$actual_bytes" -ne "$expected_bytes" || "$actual_count" -ne "$expected_parts" ]]; then
+            echo "Remote release asset verification failed: $actual_count parts, $actual_bytes bytes."
+            exit 1
+          fi
+          release_url="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url --jq '.url')"
+          echo "release_url=$release_url" >> "$GITHUB_OUTPUT"
+          echo "Verified $actual_count release parts totaling $actual_bytes bytes."
+
+      - name: Publish transfer summary in repository
+        uses: actions/github-script@v7
+        env:
+          REPORT_PATH: ${{ runner.temp }}/archive-stats.json
+          ORIGINAL_SIZE: ${{ steps.download.outputs.size }}
+          ORIGINAL_SHA256: ${{ steps.download.outputs.sha256 }}
+          ARCHIVE_SOLID: ${{ steps.inspect.outputs.solid }}
+          ARCHIVE_TYPE: ${{ steps.inspect.outputs.archive_type }}
+          FILE_COUNT: ${{ steps.inspect.outputs.file_count }}
+          EXPANDED_BYTES: ${{ steps.inspect.outputs.expanded_bytes }}
+          SOURCE_COUNT: ${{ steps.inspect.outputs.source_count }}
+          PART_COUNT: ${{ steps.upload.outputs.part_count }}
+          RELEASE_URL: ${{ steps.verify.outputs.release_url }}
+        with:
+          script: |
+            const fs = require('fs');
+            const stats = JSON.parse(fs.readFileSync(process.env.REPORT_PATH, 'utf8'));
+            const path = 'security-reports/drive-archive-transfer.md';
+            const branch = context.ref.replace(/^refs\/heads\//, '');
+            const text = [
+              '# Drive archive transfer verification',
+              '',
+              '- Downloaded bytes: ' + process.env.ORIGINAL_SIZE,
+              '- SHA-256: `' + process.env.ORIGINAL_SHA256 + '`',
+              '- RAR type: ' + process.env.ARCHIVE_TYPE,
+              '- Solid archive: ' + process.env.ARCHIVE_SOLID,
+              '- Listed files: ' + process.env.FILE_COUNT,
+              '- Total unpacked bytes from headers: ' + process.env.EXPANDED_BYTES,
+              '- Source-like files by extension heuristic: ' + process.env.SOURCE_COUNT,
+              '- Other/assets files: ' + stats.assets_or_other_file_count,
+              '- Byte-preserving release parts: ' + process.env.PART_COUNT,
+              '- Draft release (not published): ' + process.env.RELEASE_URL,
+              '',
+              'No archive or extracted game files were committed to normal Git. The draft release remains unpublished.',
+            ].join('\n') + '\n';
+            let sha;
+            try {
+              const current = await github.rest.repos.getContent({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                path,
+                ref: branch,
+              });
+              if (Array.isArray(current.data)) throw new Error('Summary path is not a file');
+              sha = current.data.sha;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+            await github.rest.repos.createOrUpdateFileContents({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              path,
+              message: 'Record verified Drive archive transfer',
+              content: Buffer.from(text, 'utf8').toString('base64'),
+              branch,
+              ...(sha ? { sha } : {}),
+            });
+            await core.summary.addHeading('Drive archive staged and verified').addRaw(text).write();
