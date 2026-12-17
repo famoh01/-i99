@@ -66,7 +66,7 @@ jobs:
             echo "Repository secret DRIVE_FILE_ID is not configured."
             exit 1
           fi
-          python -m gdown --id "$DRIVE_FILE_ID" --output "$RUNNER_TEMP/drive-archive.rar"
+          python -m gdown "$DRIVE_FILE_ID" --output "$RUNNER_TEMP/drive-archive.rar" --continue --retries 3
           test -s "$RUNNER_TEMP/drive-archive.rar"
 
       - name: Extract source files only
