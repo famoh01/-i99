@@ -25,6 +25,8 @@ CODE_EXTS = {
     ".js", ".jsx", ".ts", ".tsx", ".py", ".php", ".phtml", ".go", ".rb", ".rs",
     ".lua", ".pl", ".pm", ".vb", ".aspx", ".asp", ".jsp", ".sql", ".prc", ".proc",
     ".pks", ".pkb", ".sh", ".bat", ".ps1", ".inc", ".def", ".rc", ".mak", ".cmake",
+}
+TEXT_EXTS = CODE_EXTS | {
     ".ini", ".cfg", ".conf", ".config", ".xml", ".json", ".properties", ".yaml", ".yml",
     ".toml", ".env", ".txt",
 }
@@ -55,7 +57,7 @@ def safe_decode(p):
 
 files = []
 skipped_candidates = 0
-candidate_paths = [p for p in ROOT.rglob("*") if p.is_file() and p.suffix.lower() in CODE_EXTS]
+candidate_paths = [p for p in ROOT.rglob("*") if p.is_file() and p.suffix.lower() in TEXT_EXTS]
 for p in candidate_paths:
     text = safe_decode(p)
     if text is not None:
@@ -70,17 +72,19 @@ security_sites = []
 text_lines = 0
 for path, text in files:
     rel = norm_path(path)
+    is_code = path.suffix.lower() in CODE_EXTS
     for number, line in enumerate(text.splitlines(), 1):
         text_lines += 1
         # Never place credential-looking literal values in reports.
         if DB_CONN.search(line):
             labels = sorted(set(m.group(0).lower() for m in DB_CONN.finditer(line)))
             connections.append((rel, number, ", ".join(labels)))
-        if QUERY_WORDS.search(line) or (QUERY_CALL.search(line) and re.search(r"\b(sql|query|command|statement)\b", line, re.I)):
+        # SQL keywords in interface/layout XML are ordinary UI text; query inventory is source/SQL only.
+        if is_code and (QUERY_WORDS.search(line) or (QUERY_CALL.search(line) and re.search(r"\b(sql|query|command|statement)\b", line, re.I))):
             queries.append((rel, number, "SQL statement/query API indicator"))
-        if PROC.search(line):
+        if is_code and PROC.search(line):
             procedure_sites.append((rel, number, "stored procedure/function/call indicator"))
-        if AUTH.search(line) and (QUERY_WORDS.search(line) or QUERY_CALL.search(line)):
+        if is_code and AUTH.search(line) and (QUERY_WORDS.search(line) or QUERY_CALL.search(line)):
             security_sites.append((rel, number, "authentication/account/game-management context; review query semantics"))
 
 candidates = {}
@@ -101,6 +105,8 @@ for item in semgrep_data.get("results", []):
     }
 
 for path, text in files:
+    if path.suffix.lower() not in CODE_EXTS:
+        continue
     rel = norm_path(path)
     lines = text.splitlines()
     for i, line in enumerate(lines, 1):
@@ -138,6 +144,7 @@ with (OUT / "VULNERABLE_QUERIES.csv").open("w", newline="", encoding="utf-8") as
         w.writerow([x["file"], x["line"], x["severity"], x["type"], "[Source excerpt withheld from public report]", x["evidence"], x["recommendation"], "Static candidate; manual source-to-sink validation required"])
 
 source_suffix_counts = Counter(p.suffix.lower() or "[no extension]" for p, _ in files)
+code_file_count = sum(1 for p, _ in files if p.suffix.lower() in CODE_EXTS)
 semgrep_count = len(semgrep_data.get("results", []))
 line_count = len(queries)
 
@@ -146,7 +153,7 @@ sqli = [
     "## Scope and method", "",
     "Static audit of source, SQL/procedure, and text configuration files selectively extracted from the checksum-verified original RAR on a temporary GitHub-hosted runner.",
     "The archive and extracted source were not added to Git. Binary game assets and database/data dumps were excluded. Semgrep `p/sql-injection` and a conservative SQL-string-construction heuristic were used. No public/third-party services were contacted; no dynamic exploit tests were run.",
-    "", f"- Candidate source/config text files scanned: {len(files)}", f"- Candidate-extension files skipped as binary, unreadable, or over 8 MiB: {skipped_candidates}", f"- Text lines scanned: {text_lines}",
+    "", f"- Candidate source/config text files scanned: {len(files)}", f"- Program/source/SQL files scanned by query heuristics: {code_file_count}", f"- Candidate-extension files skipped as binary, unreadable, or over 8 MiB: {skipped_candidates}", f"- Text lines scanned: {text_lines}",
     f"- Semgrep SQL injection rule matches: {semgrep_count}", f"- Distinct static review candidates: {len(findings)}", "",
     "## Findings", "",
 ]
@@ -163,7 +170,7 @@ sqli += ["", "## Verification and limitations", "", "These are static review can
 db = [
     "# DATABASE_SECURITY_REPORT.md", "", "## Scope", "",
     "Static inventory of database connection and SQL indicators in selectively extracted source/configuration text. Values of connection strings and credential-like literals are never reported. Database dumps, binary assets, and live servers were not accessed.", "",
-    f"- Candidate text files scanned: {len(files)}", f"- Connection/API indicators: {len(connections)}", f"- SQL/query indicators: {len(queries)}", f"- Stored procedure/function/call indicators: {len(procedure_sites)}", f"- Auth/account/game-management-adjacent query indicators: {len(security_sites)}", "",
+    f"- Candidate text files scanned: {len(files)}", f"- Program/source/SQL files queried for SQL indicators: {code_file_count}", f"- Connection/API indicators: {len(connections)}", f"- SQL/query indicators: {len(queries)}", f"- Stored procedure/function/call indicators: {len(procedure_sites)}", f"- Auth/account/game-management-adjacent query indicators: {len(security_sites)}", "",
     "## Database connection/API locations", "",
 ]
 if connections:
@@ -206,4 +213,4 @@ recs = [
 ]
 (OUT / "SECURITY_FIX_RECOMMENDATIONS.md").write_text("\n".join(recs), encoding="utf-8")
 
-print(json.dumps({"scanned_files": len(files), "text_lines": text_lines, "connection_indicators": len(connections), "query_indicators": len(queries), "procedure_indicators": len(procedure_sites), "auth_adjacent_indicators": len(security_sites), "semgrep_matches": semgrep_count, "static_candidates": len(findings), "extensions": dict(source_suffix_counts)}, indent=2))
+print(json.dumps({"scanned_files": len(files), "program_source_sql_files": code_file_count, "text_lines": text_lines, "connection_indicators": len(connections), "query_indicators": len(queries), "procedure_indicators": len(procedure_sites), "auth_adjacent_indicators": len(security_sites), "semgrep_matches": semgrep_count, "static_candidates": len(findings), "extensions": dict(source_suffix_counts)}, indent=2))
