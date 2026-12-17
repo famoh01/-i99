@@ -1,0 +1,156 @@
+name: Scan Drive archive for SQL injection
+
+on:
+  push:
+    branches:
+      - arena/cb76231a-i99
+    paths:
+      - .github/workflows/scan-drive-sqli.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Extract source and run static SQLi scan
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Check whether the Drive file secret is configured
+        id: preflight
+        env:
+          DRIVE_FILE_ID: ${{ secrets.DRIVE_FILE_ID }}
+        shell: bash
+        run: |
+          if [[ -z "${DRIVE_FILE_ID:-}" ]]; then
+            echo "::notice::Add repository secret DRIVE_FILE_ID, then re-run this workflow. No archive was downloaded."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout workflow repository
+        if: steps.preflight.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check available disk space
+        if: steps.preflight.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          available_kb="$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 {print $4}')"
+          required_kb=$((11233809147 / 1024 + 900000))
+          if (( available_kb < required_kb )); then
+            echo "Insufficient runner disk space for the 11.23 GB archive and extraction overhead."
+            exit 1
+          fi
+
+      - name: Install archive and scanner tools
+        if: steps.preflight.outputs.ready == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full
+          python -m pip install --disable-pip-version-check --quiet gdown semgrep
+
+      - name: Download archive to the temporary runner
+        if: steps.preflight.outputs.ready == 'true'
+        env:
+          DRIVE_FILE_ID: ${{ secrets.DRIVE_FILE_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${DRIVE_FILE_ID:-}" ]]; then
+            echo "Repository secret DRIVE_FILE_ID is not configured."
+            exit 1
+          fi
+          python -m gdown --id "$DRIVE_FILE_ID" --output "$RUNNER_TEMP/drive-archive.rar"
+          test -s "$RUNNER_TEMP/drive-archive.rar"
+
+      - name: Extract source files only
+        if: steps.preflight.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/drive-archive.rar"
+          source_dir="$RUNNER_TEMP/source"
+          mkdir -p "$source_dir"
+          patterns=(php phtml cs java js jsx ts tsx py go rb c cc cpp h hpp vb aspx jsp asp pl pm scala kt swift rs lua)
+          include_args=()
+          for ext in "${patterns[@]}"; do
+            include_args+=("-ir!*.$ext")
+          done
+          if ! 7z x "$archive" -o"$source_dir" -y -bso0 -bsp0 "${include_args[@]}" >"$RUNNER_TEMP/extract.log" 2>&1; then
+            echo "Archive extraction failed. The file may be inaccessible, encrypted, unsupported, or out of runner disk space."
+            exit 1
+          fi
+          source_count="$(find "$source_dir" -type f | wc -l | tr -d ' ')"
+          if [[ "$source_count" -eq 0 ]]; then
+            echo "No recognized source files were found in the archive."
+            exit 1
+          fi
+          echo "Extracted $source_count source files to the temporary runner."
+
+      - name: Run Semgrep SQL injection rules
+        if: steps.preflight.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          semgrep scan --config p/sql-injection --json --quiet "$RUNNER_TEMP/source" \
+            > "$RUNNER_TEMP/semgrep.json" 2> "$RUNNER_TEMP/semgrep.stderr"
+          scan_status=$?
+          set -e
+          if [[ ! -s "$RUNNER_TEMP/semgrep.json" ]]; then
+            echo "Semgrep did not produce a report (exit code $scan_status)."
+            exit 1
+          fi
+          echo "$scan_status" > "$RUNNER_TEMP/semgrep.exit"
+
+      - name: Create sanitized findings report
+        if: steps.preflight.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          raw = json.loads(Path(os.environ["RUNNER_TEMP"], "semgrep.json").read_text())
+          results = raw.get("results", [])
+          report = [
+              "# SQL injection static scan",
+              "",
+              "Semgrep `p/sql-injection` results from source files extracted on an ephemeral GitHub-hosted runner.",
+              "No source code or matched code snippets are included in this report.",
+              "",
+              f"Potential findings: **{len(results)}**",
+              "",
+          ]
+          if results:
+              report.append("| Severity | Rule | Location |")
+              report.append("|---|---|---|")
+              for item in results:
+                  extra = item.get("extra", {})
+                  severity = str(extra.get("severity", "UNKNOWN")).replace("|", " ")
+                  rule = str(item.get("check_id", "unknown")).replace("|", " ").replace("`", "")
+                  path = str(item.get("path", "unknown")).replace("|", " ").replace("`", "")
+                  line = item.get("start", {}).get("line", "?")
+                  report.append(f"| {severity} | `{rule}` | `{path}:{line}` |")
+          else:
+              report.append("No matches were reported by this rule set. This is not proof that the code is free of SQL injection.")
+          Path(os.environ["RUNNER_TEMP"], "sqli-report.md").write_text("\n".join(report) + "\n")
+          PY
+          cat "$RUNNER_TEMP/sqli-report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish sanitized report only
+        if: steps.preflight.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sql-injection-scan-report
+          path: ${{ runner.temp }}/sqli-report.md
+          if-no-files-found: error
+          retention-days: 14
