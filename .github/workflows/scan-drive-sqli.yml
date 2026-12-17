@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   scan:
@@ -146,7 +146,7 @@ jobs:
           PY
           cat "$RUNNER_TEMP/sqli-report.md" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish sanitized report only
+      - name: Publish sanitized report artifact
         if: steps.preflight.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
@@ -154,3 +154,37 @@ jobs:
           path: ${{ runner.temp }}/sqli-report.md
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish sanitized report to this branch
+        if: steps.preflight.outputs.ready == 'true'
+        uses: actions/github-script@v7
+        env:
+          REPORT_PATH: ${{ runner.temp }}/sqli-report.md
+        with:
+          script: |
+            const fs = require('fs');
+            const path = 'security-reports/sqli-latest.md';
+            const branch = context.ref.replace(/^refs\/heads\//, '');
+            const content = fs.readFileSync(process.env.REPORT_PATH, 'utf8');
+            let sha;
+            try {
+              const current = await github.rest.repos.getContent({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                path,
+                ref: branch,
+              });
+              if (Array.isArray(current.data)) throw new Error('Report path is not a file');
+              sha = current.data.sha;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+            await github.rest.repos.createOrUpdateFileContents({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              path,
+              message: 'Publish sanitized SQL injection scan report',
+              content: Buffer.from(content, 'utf8').toString('base64'),
+              branch,
+              ...(sha ? { sha } : {}),
+            });
