@@ -1,0 +1,456 @@
+name: Restore and inspect original game archive
+
+on:
+  push:
+    branches:
+      - arena/cb76231a-i99
+    paths:
+      - .github/workflows/restore-extract-game.yml
+
+permissions:
+  contents: write
+
+jobs:
+  restore:
+    name: Reassemble, test, list, and extract if space allows
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: lastchaos-nina-classic-50142218470
+      EXPECTED_SIZE: '11233809147'
+      EXPECTED_SHA256: 3ce1c20135f2c4dc2262375cc9e22dfb6d40f30b599447b4ef696e0ae161b0a0
+    steps:
+      - name: Install archive inspection tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full libarchive-tools
+          sudo apt-get install -y -qq unrar-free || true
+          sudo apt-get install -y -qq unar || true
+          python -m pip install --disable-pip-version-check --quiet rarfile
+
+      - name: Verify draft assets and prepare manifest
+        id: assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/meta" "$RUNNER_TEMP/chunk"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url,isDraft,assets > "$RUNNER_TEMP/meta/release.json"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern transfer-manifest.txt --dir "$RUNNER_TEMP/meta"
+          python - "$RUNNER_TEMP/meta" "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          output = Path(sys.argv[2])
+          release = json.loads((root / "release.json").read_text())
+          manifest = (root / "transfer-manifest.txt").read_text(encoding="utf-8")
+          size_match = re.search(r"^Original size: (\d+) bytes$", manifest, re.M)
+          sha_match = re.search(r"^Original SHA-256: ([0-9a-f]{64})$", manifest, re.M)
+          rows = re.findall(r"^(LastChaos-Nina-classic\.rar\.part\d+) \| (\d+) \| ([0-9a-f]{64})$", manifest, re.M)
+          if not release.get("isDraft"):
+              raise SystemExit("Expected the existing staging release to remain a draft.")
+          if not size_match or not sha_match or not rows:
+              raise SystemExit("Transfer manifest is incomplete or malformed.")
+          expected_size = int(size_match.group(1))
+          if expected_size != 11233809147 or sha_match.group(1) != "3ce1c20135f2c4dc2262375cc9e22dfb6d40f30b599447b4ef696e0ae161b0a0":
+              raise SystemExit("Manifest does not match the expected original archive.")
+          if sum(int(row[1]) for row in rows) != expected_size or len(rows) != 21:
+              raise SystemExit("Manifest part count or total size is incorrect.")
+          remote_parts = {
+              item["name"]: item["size"] for item in release.get("assets", [])
+              if item["name"].startswith("LastChaos-Nina-classic.rar.part")
+          }
+          if len(remote_parts) != len(rows):
+              raise SystemExit("Draft release is missing one or more archive parts.")
+          for name, size, _ in rows:
+              if remote_parts.get(name) != int(size):
+                  raise SystemExit(f"Remote asset size mismatch: {name}")
+          (root / "parts.tsv").write_text("".join("\t".join(row) + "\n" for row in rows), encoding="utf-8")
+          with output.open("a") as handle:
+              handle.write(f"part_count={len(rows)}\n")
+              handle.write(f"archive_size={expected_size}\n")
+              handle.write(f"archive_sha256={sha_match.group(1)}\n")
+          print(f"Verified 21 draft assets totaling {expected_size} bytes.")
+          PY
+
+      - name: Check runner space before reassembly
+        shell: bash
+        run: |
+          set -euo pipefail
+          available="$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -d ' ')"
+          needed=$((11233809147 + 536870912 + 536870912))
+          echo "Available: $available bytes; required for reassembled RAR, one part, and safety margin: $needed bytes"
+          if (( available < needed )); then
+            echo "Insufficient runner space; no release part has been downloaded."
+            exit 1
+          fi
+
+      - name: Reassemble and verify each original part
+        id: rebuild
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/LastChaos Nina classic.rar"
+          : > "$archive"
+          while IFS=$'\t' read -r name expected_part_size expected_part_sha; do
+            [[ -n "$name" ]] || continue
+            rm -f "$RUNNER_TEMP/chunk/$name"
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$name" --dir "$RUNNER_TEMP/chunk"
+            part="$RUNNER_TEMP/chunk/$name"
+            actual_part_size="$(stat -c '%s' "$part")"
+            actual_part_sha="$(sha256sum "$part" | awk '{print $1}')"
+            if [[ "$actual_part_size" -ne "$expected_part_size" || "$actual_part_sha" != "$expected_part_sha" ]]; then
+              echo "Part verification failed: $name"
+              exit 1
+            fi
+            cat "$part" >> "$archive"
+            rm -f "$part"
+          done < "$RUNNER_TEMP/meta/parts.tsv"
+          actual_size="$(stat -c '%s' "$archive")"
+          actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
+          if [[ "$actual_size" -ne "$EXPECTED_SIZE" || "$actual_sha" != "$EXPECTED_SHA256" ]]; then
+            echo "Reassembled RAR does not match the expected size and SHA-256."
+            exit 1
+          fi
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "size=$actual_size" >> "$GITHUB_OUTPUT"
+          echo "sha256=$actual_sha" >> "$GITHUB_OUTPUT"
+          echo "Reassembled original verified: $actual_size bytes; SHA-256 $actual_sha"
+
+      - name: List archive and calculate expanded size
+        id: listing
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/LastChaos Nina classic.rar"
+          python - "$archive" "$RUNNER_TEMP/archive-file-list.csv" "$RUNNER_TEMP/listing-stats.json" <<'PY'
+          import csv
+          import json
+          import ntpath
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path, PurePosixPath
+          import rarfile
+
+          archive_path, csv_path, stats_path = map(Path, sys.argv[1:])
+          source_exts = {
+              ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
+              ".cs", ".java", ".js", ".jsx", ".ts", ".tsx", ".py", ".php",
+              ".phtml", ".go", ".rb", ".rs", ".lua", ".pl", ".pm", ".vb",
+              ".aspx", ".asp", ".jsp", ".sql", ".sh", ".bat", ".ps1",
+          }
+          entries = []
+          solid = "unknown"
+          listing_backend = "rarfile-header-parser"
+          listing_error = ""
+          try:
+              with rarfile.RarFile(str(archive_path)) as rf:
+                  members = rf.infolist()
+                  solid = "yes" if rf.is_solid() else "no"
+                  for info in members:
+                      path = info.filename
+                      size = int(info.file_size or 0)
+                      is_dir = bool(info.is_dir())
+                      ext = Path(path).suffix.lower()
+                      category = "directory" if is_dir else ("source-like" if ext in source_exts else "asset-or-other")
+                      entries.append((path, size, category, ext, is_dir))
+          except Exception as exc:
+              listing_error = f"rarfile parser: {type(exc).__name__}: {exc}"
+
+          if not entries:
+              listing_backend = "7z technical-listing fallback"
+              proc = subprocess.run(["7z", "l", "-slt", str(archive_path)], text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, errors="replace")
+              blocks = re.split(r"(?m)^-{5,}\s*$", proc.stdout)
+              archive_info = {}
+              for block_index, block in enumerate(blocks):
+                  fields = {}
+                  for line in block.splitlines():
+                      if " = " in line:
+                          key, value = line.split(" = ", 1)
+                          fields[key.strip()] = value.strip()
+                  if block_index == 1:
+                      archive_info = fields
+                  if "Path" not in fields or "Size" not in fields or fields.get("Folder") == "+":
+                      continue
+                  try:
+                      size = int(fields["Size"])
+                  except ValueError:
+                      continue
+                  path = fields["Path"]
+                  ext = Path(path).suffix.lower()
+                  category = "source-like" if ext in source_exts else "asset-or-other"
+                  entries.append((path, size, category, ext, False))
+              solid_value = archive_info.get("Solid", "unknown").lower()
+              if solid_value in {"+", "true", "yes"}:
+                  solid = "yes"
+              elif solid_value in {"-", "false", "no"}:
+                  solid = "no"
+              listing_error += f"; 7z exit={proc.returncode}; stderr={proc.stderr[-2000:]}"
+
+          if not entries:
+              raise SystemExit("Could not parse RAR headers with rarfile or 7z. " + listing_error)
+
+          file_entries = [item for item in entries if not item[4]]
+          total_bytes = sum(item[1] for item in file_entries)
+          source_entries = [item for item in file_entries if item[2] == "source-like"]
+          unsafe_paths = [item[0] for item in entries if PurePosixPath(item[0].replace("\\", "/")).is_absolute() or ".." in PurePosixPath(item[0].replace("\\", "/")).parts or bool(ntpath.splitdrive(item[0])[0])]
+          with csv_path.open("w", newline="", encoding="utf-8") as handle:
+              writer = csv.writer(handle)
+              writer.writerow(["path", "unpacked_bytes", "category", "extension", "is_directory", "unsafe_path"])
+              writer.writerows([*item, item[0] in unsafe_paths] for item in entries)
+
+          stats = {
+              "archive_type": "RAR",
+              "solid": solid,
+              "listing_backend": listing_backend,
+              "unsafe_path_count": len(unsafe_paths),
+              "listing_warning": listing_error,
+              "entry_count": len(entries),
+              "file_count": len(file_entries),
+              "expanded_bytes": total_bytes,
+              "source_like_file_count": len(source_entries),
+              "source_like_bytes": sum(item[1] for item in source_entries),
+              "asset_or_other_file_count": len(file_entries) - len(source_entries),
+              "asset_or_other_bytes": total_bytes - sum(item[1] for item in source_entries),
+          }
+          stats_path.write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(stats))
+          PY
+          stats="$RUNNER_TEMP/listing-stats.json"
+          echo "file_count=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["file_count"])' "$stats")" >> "$GITHUB_OUTPUT"
+          echo "entry_count=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["entry_count"])' "$stats")" >> "$GITHUB_OUTPUT"
+          echo "expanded_bytes=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["expanded_bytes"])' "$stats")" >> "$GITHUB_OUTPUT"
+          echo "solid=$(python -c 'import json,sys;print(str(json.load(open(sys.argv[1]))["solid"]).lower())' "$stats")" >> "$GITHUB_OUTPUT"
+          echo "source_like_files=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["source_like_file_count"])' "$stats")" >> "$GITHUB_OUTPUT"
+          echo "unsafe_path_count=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["unsafe_path_count"])' "$stats")" >> "$GITHUB_OUTPUT"
+
+      - name: Test RAR integrity before extraction
+        id: integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/LastChaos Nina classic.rar"
+          set +e
+          7z t "$archive" > "$RUNNER_TEMP/7z-test.log" 2>&1
+          test_status=$?
+          set -e
+          integrity_tool=7z
+          integrity_status=failed
+          if [[ "$test_status" -eq 0 ]]; then
+            integrity_status=passed
+          else
+            set +e
+            python - "$archive" > "$RUNNER_TEMP/rarfile-test.log" 2>&1 <<'PY'
+          import sys, rarfile
+          with rarfile.RarFile(sys.argv[1]) as rf:
+              rf.testrar()
+          PY
+            fallback_status=$?
+            set -e
+            integrity_tool=rarfile-backend
+            if [[ "$fallback_status" -eq 0 ]]; then integrity_status=passed; fi
+          fi
+          echo "tool=$integrity_tool" >> "$GITHUB_OUTPUT"
+          echo "status=$integrity_status" >> "$GITHUB_OUTPUT"
+          echo "7z_exit=$test_status" >> "$GITHUB_OUTPUT"
+          if [[ "$integrity_status" != passed ]]; then
+            echo "RAR integrity test did not pass; extraction is prohibited."
+            exit 1
+          fi
+          echo "RAR integrity passed using $integrity_tool."
+
+      - name: Extract only if the full output fits
+        id: extract
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/LastChaos Nina classic.rar"
+          stats="$RUNNER_TEMP/listing-stats.json"
+          unsafe="$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["unsafe_path_count"])' "$stats")"
+          if (( unsafe > 0 )); then
+            echo "Unsafe archive paths detected; extraction is skipped to prevent writing outside the target directory."
+            echo "status=skipped-unsafe-paths" >> "$GITHUB_OUTPUT"
+            echo "file_count=0" >> "$GITHUB_OUTPUT"
+            echo "extracted_bytes=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          expanded_bytes="$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["expanded_bytes"])' "$stats")"
+          available="$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -d ' ')"
+          safety=$((536870912))
+          echo "Expanded bytes from RAR headers: $expanded_bytes; current free bytes: $available"
+          if (( available < expanded_bytes + safety )); then
+            echo "Extraction skipped: the full output plus safety margin does not fit on this runner."
+            echo "status=skipped-insufficient-space" >> "$GITHUB_OUTPUT"
+            echo "file_count=0" >> "$GITHUB_OUTPUT"
+            echo "extracted_bytes=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          out="$RUNNER_TEMP/extracted"
+          mkdir -p "$out"
+          if ! 7z x "$archive" -o"$out" -y > "$RUNNER_TEMP/7z-extract.log" 2>&1; then
+            echo "7-Zip extraction failed; trying bsdtar without modifying the RAR."
+            rm -rf "$out"
+            mkdir -p "$out"
+            if ! bsdtar -xf "$archive" -C "$out" > "$RUNNER_TEMP/bsdtar-extract.log" 2>&1; then
+              echo "Both extraction tools failed. Partial output will be discarded."
+              rm -rf "$out"
+              exit 1
+            fi
+          fi
+          python - "$out" "$GITHUB_OUTPUT" "$stats" <<'PY'
+          import json, os, shutil, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          expected = json.loads(Path(sys.argv[3]).read_text())
+          count = 0
+          total = 0
+          for current, dirs, files in os.walk(root, followlinks=False):
+              for name in files:
+                  p = Path(current) / name
+                  count += 1
+                  total += p.stat(follow_symlinks=False).st_size
+          if count != expected["file_count"] or total != expected["expanded_bytes"]:
+              with open(sys.argv[2], "a") as handle:
+                  handle.write(f"status=verification-failed\nfile_count={count}\nextracted_bytes={total}\n")
+              shutil.rmtree(root, ignore_errors=True)
+              raise SystemExit(f"Extraction verification mismatch: expected {expected['file_count']} files/{expected['expanded_bytes']} bytes, got {count}/{total}.")
+          with open(sys.argv[2], "a") as handle:
+              handle.write(f"status=extracted-verified\nfile_count={count}\nextracted_bytes={total}\n")
+          print(f"Extracted and verified files: {count}; bytes: {total}")
+          PY
+
+      - name: Build SOURCE_REPORT.md
+        id: report
+        if: always() && steps.listing.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - "$RUNNER_TEMP/listing-stats.json" "$RUNNER_TEMP/archive-file-list.csv" \
+            "$RUNNER_TEMP/SOURCE_REPORT.md" "$RUNNER_TEMP/7z-test.log" <<'PY'
+          import csv
+          import html
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          stats_path, csv_path, report_path, test_log = map(Path, sys.argv[1:])
+          stats = json.loads(stats_path.read_text())
+          extracted = os.environ.get("EXTRACT_STATUS", "unknown")
+          extracted_files = os.environ.get("EXTRACTED_FILES", "0")
+          extracted_bytes = os.environ.get("EXTRACTED_BYTES", "0")
+          lines = [
+              "# SOURCE_REPORT.md",
+              "",
+              "- Archive: `LastChaos Nina classic.rar`",
+              "- Original bytes: 11233809147",
+              "- SHA-256: `3ce1c20135f2c4dc2262375cc9e22dfb6d40f30b599447b4ef696e0ae161b0a0`",
+              "- Archive format: RAR",
+              f"- Solid compression: {stats['solid']}",
+              f"- Listing backend: {stats['listing_backend']}",
+              f"- Unsafe paths: {stats['unsafe_path_count']}",
+              f"- Integrity test: {os.environ.get('INTEGRITY_STATUS', 'unknown')} ({os.environ.get('INTEGRITY_TOOL', 'unknown')})",
+              f"- Archive entries: {stats['entry_count']}",
+              f"- Files: {stats['file_count']}",
+              f"- Total expanded bytes from headers: {stats['expanded_bytes']}",
+              f"- Source-like files by extension heuristic: {stats['source_like_file_count']} ({stats['source_like_bytes']} bytes)",
+              f"- Assets/other files: {stats['asset_or_other_file_count']} ({stats['asset_or_other_bytes']} bytes)",
+              f"- Extraction status: {extracted}",
+              f"- Extracted files/bytes: {extracted_files} / {extracted_bytes}",
+              "",
+              "## Full archive structure",
+              "",
+              "The following paths and sizes come from RAR headers. Source/asset labels are extension-based heuristics, not code review.",
+              "",
+              "| Path | Unpacked bytes | Category | Unsafe path? |",
+              "|---|---:|---|---|",
+          ]
+          with csv_path.open(newline="", encoding="utf-8") as handle:
+              for entry in csv.DictReader(handle):
+                  path = html.escape(entry["path"].replace("\n", "\\n").replace("\r", "\\r")).replace("|", "&#124;").replace("`", "'")
+                  size = entry["unpacked_bytes"]
+                  category = entry["category"]
+                  unsafe = entry["unsafe_path"]
+                  lines.append(f"| `{path}` | {size} | {category} | {unsafe} |")
+          if not csv_path.stat().st_size or stats["file_count"] == 0:
+              lines.extend(["", "File listing was empty; check the archive inspection logs."])
+          report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(f"SOURCE_REPORT.md size: {report_path.stat().st_size} bytes")
+          PY
+        env:
+          EXTRACT_STATUS: ${{ steps.extract.outputs.status }}
+          EXTRACTED_FILES: ${{ steps.extract.outputs.file_count }}
+          EXTRACTED_BYTES: ${{ steps.extract.outputs.extracted_bytes }}
+          INTEGRITY_STATUS: ${{ steps.integrity.outputs.status }}
+          INTEGRITY_TOOL: ${{ steps.integrity.outputs.tool }}
+
+      - name: Upload SOURCE_REPORT.md to the unpublished draft release
+        if: always() && steps.report.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/SOURCE_REPORT.md"
+          if [[ -f "$report" ]]; then
+            gh release upload "$RELEASE_TAG" "$report" --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+
+      - name: Publish concise summary to repository
+        if: always() && steps.report.outcome == 'success'
+        uses: actions/github-script@v7
+        env:
+          REPORT_PATH: ${{ runner.temp }}/listing-stats.json
+          EXTRACT_STATUS: ${{ steps.extract.outputs.status }}
+          INTEGRITY_STATUS: ${{ steps.integrity.outputs.status }}
+          INTEGRITY_TOOL: ${{ steps.integrity.outputs.tool }}
+        with:
+          script: |
+            const fs = require('fs');
+            const stats = JSON.parse(fs.readFileSync(process.env.REPORT_PATH, 'utf8'));
+            const path = 'security-reports/game-extraction-summary.md';
+            const branch = context.ref.replace(/^refs\/heads\//, '');
+            const text = [
+              '# Game archive extraction summary',
+              '',
+              '- Original RAR checksum verified: `3ce1c20135f2c4dc2262375cc9e22dfb6d40f30b599447b4ef696e0ae161b0a0`',
+              '- Integrity test: ' + process.env.INTEGRITY_STATUS + ' (' + process.env.INTEGRITY_TOOL + ')',
+              '- Archive entries/files: ' + stats.entry_count + ' / ' + stats.file_count,
+              '- Total expanded bytes: ' + stats.expanded_bytes,
+              '- Source-like files (extension heuristic): ' + stats.source_like_file_count,
+              '- Assets/other files: ' + stats.asset_or_other_file_count,
+              '- Extraction status: ' + process.env.EXTRACT_STATUS,
+              '- Full `SOURCE_REPORT.md` is attached to the unpublished draft release.',
+              '',
+              'No game files were committed to normal Git.',
+            ].join('\n') + '\n';
+            let sha;
+            try {
+              const current = await github.rest.repos.getContent({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                path,
+                ref: branch,
+              });
+              if (Array.isArray(current.data)) throw new Error('Summary path is not a file');
+              sha = current.data.sha;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+            await github.rest.repos.createOrUpdateFileContents({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              path,
+              message: 'Record archive extraction status',
+              content: Buffer.from(text, 'utf8').toString('base64'),
+              branch,
+              ...(sha ? { sha } : {}),
+            });
+            await core.summary.addHeading('Game archive inspection completed').addRaw(text).write();
