@@ -6,6 +6,7 @@ Static audit of source, SQL/procedure, and text configuration files selectively 
 The archive and extracted source were not added to Git. Binary game assets and database/data dumps were excluded. Semgrep `p/sql-injection` and a conservative SQL-string-construction heuristic were used. No public/third-party services were contacted; no dynamic exploit tests were run.
 
 - Candidate source/config text files scanned: 299
+- Program/source/SQL files scanned by query heuristics: 6
 - Candidate-extension files skipped as binary, unreadable, or over 8 MiB: 185
 - Text lines scanned: 56577
 - Semgrep SQL injection rule matches: 0
