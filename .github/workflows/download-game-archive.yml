@@ -81,11 +81,23 @@ jobs:
           archive="$RUNNER_TEMP/LastChaos Nina classic.rar"
           listing="$RUNNER_TEMP/rar-listing.txt"
           csv="$RUNNER_TEMP/archive-file-list.csv"
-          if ! 7z l -slt -sccUTF-8 "$archive" > "$listing" 2> "$RUNNER_TEMP/7z-listing.stderr"; then
-            echo "7-Zip could not list the archive; it may be corrupt or unsupported."
-            exit 1
-          fi
-          python - "$listing" "$csv" "$RUNNER_TEMP/archive-stats.json" <<'PY'
+          listing_status=ok
+          if ! 7z l -slt "$archive" > "$listing" 2> "$RUNNER_TEMP/7z-listing.stderr"; then
+            listing_status=failed
+            printf 'path,unpacked_bytes,category,extension\n' > "$csv"
+            python - "$RUNNER_TEMP/archive-stats.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          Path(sys.argv[1]).write_text(json.dumps({
+              "archive_type": "unknown", "solid": "unknown", "listing_status": "failed",
+              "file_count": None, "expanded_bytes": None,
+              "source_file_count_heuristic": None, "source_bytes_heuristic": None,
+              "assets_or_other_file_count": None, "assets_or_other_bytes": None,
+          }, indent=2) + "\\n", encoding="utf-8")
+          PY
+            echo "Archive download is intact, but 7-Zip could not list its contents; no extraction will be attempted."
+          else
+            python - "$listing" "$csv" "$RUNNER_TEMP/archive-stats.json" <<'PY'
           import csv
           import json
           import re
@@ -122,12 +134,10 @@ jobs:
               category = "source" if ext in source_exts else "assets_or_other"
               entries.append((path, size, category, ext))
 
-          if not entries:
-              raise SystemExit("No file entries with sizes were parsed from the RAR listing.")
-
-          total_bytes = sum(item[1] for item in entries)
-          source_files = sum(item[2] == "source" for item in entries)
-          source_bytes = sum(item[1] for item in entries if item[2] == "source")
+          listing_status = "ok" if entries else "unparsed"
+          total_bytes = sum(item[1] for item in entries) if entries else None
+          source_files = sum(item[2] == "source" for item in entries) if entries else None
+          source_bytes = sum(item[1] for item in entries if item[2] == "source") if entries else None
           solid_value = archive_info.get("Solid", "unknown").lower()
           solid = "yes" if solid_value in {"+", "true", "yes"} else (
               "no" if solid_value in {"-", "false", "no"} else "unknown"
@@ -141,17 +151,21 @@ jobs:
           stats = {
               "archive_type": archive_info.get("Type", "unknown"),
               "solid": solid,
-              "file_count": len(entries),
+              "listing_status": listing_status,
+              "file_count": len(entries) if entries else None,
               "expanded_bytes": total_bytes,
               "source_file_count_heuristic": source_files,
               "source_bytes_heuristic": source_bytes,
-              "assets_or_other_file_count": len(entries) - source_files,
-              "assets_or_other_bytes": total_bytes - source_bytes,
+              "assets_or_other_file_count": len(entries) - source_files if entries else None,
+              "assets_or_other_bytes": total_bytes - source_bytes if entries else None,
           }
           stats_path.write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
           print(json.dumps(stats))
           PY
+          fi
           stats="$RUNNER_TEMP/archive-stats.json"
+          listing_status="$(python -c 'import json,sys;print(json.load(open(sys.argv[1])).get("listing_status", "unknown"))' "$stats")"
+          echo "listing_status=$listing_status" >> "$GITHUB_OUTPUT"
           echo "archive_type=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["archive_type"])' "$stats")" >> "$GITHUB_OUTPUT"
           echo "solid=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["solid"])' "$stats")" >> "$GITHUB_OUTPUT"
           echo "file_count=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["file_count"])' "$stats")" >> "$GITHUB_OUTPUT"
@@ -256,6 +270,7 @@ jobs:
           ORIGINAL_SHA256: ${{ steps.download.outputs.sha256 }}
           ARCHIVE_SOLID: ${{ steps.inspect.outputs.solid }}
           ARCHIVE_TYPE: ${{ steps.inspect.outputs.archive_type }}
+          LISTING_STATUS: ${{ steps.inspect.outputs.listing_status }}
           FILE_COUNT: ${{ steps.inspect.outputs.file_count }}
           EXPANDED_BYTES: ${{ steps.inspect.outputs.expanded_bytes }}
           SOURCE_COUNT: ${{ steps.inspect.outputs.source_count }}
@@ -274,6 +289,7 @@ jobs:
               '- SHA-256: `' + process.env.ORIGINAL_SHA256 + '`',
               '- RAR type: ' + process.env.ARCHIVE_TYPE,
               '- Solid archive: ' + process.env.ARCHIVE_SOLID,
+              '- Listing status: ' + process.env.LISTING_STATUS,
               '- Listed files: ' + process.env.FILE_COUNT,
               '- Total unpacked bytes from headers: ' + process.env.EXPANDED_BYTES,
               '- Source-like files by extension heuristic: ' + process.env.SOURCE_COUNT,
