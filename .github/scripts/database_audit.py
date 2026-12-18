@@ -213,4 +213,35 @@ recs = [
 ]
 (OUT / "SECURITY_FIX_RECOMMENDATIONS.md").write_text("\n".join(recs), encoding="utf-8")
 
+# Broader code-only Semgrep results: include locations and rule metadata, never matched source lines.
+broad_path = Path(os.environ.get("BROAD_SEMGREP_JSON", ""))
+try:
+    broad_data = json.loads(broad_path.read_text(encoding="utf-8", errors="replace")) if broad_path.is_file() else {"results": []}
+except Exception:
+    broad_data = {"results": []}
+broad_findings = {}
+for item in broad_data.get("results", []):
+    start = item.get("start", {})
+    rel = norm_path(ROOT / item.get("path", ""))
+    line = int(start.get("line", 0) or 0)
+    rule = str(item.get("check_id", "unknown")).replace("|", " ").replace("`", "")
+    extra = item.get("extra", {})
+    raw_sev = str(extra.get("severity", "WARNING")).upper()
+    severity = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}.get(raw_sev, raw_sev)
+    broad_findings[(rel, line, rule)] = severity
+security = [
+    "# SECURITY_FINDINGS_REPORT.md", "",
+    "Broader static scan of the extracted candidate source/config text using Semgrep `p/security-audit` and `p/owasp-top-ten`.",
+    "This report contains only rule IDs, severity and source locations; matched source code and secret values are omitted.",
+    "", f"- Semgrep review candidates: {len(broad_findings)}", "",
+]
+if broad_findings:
+    security += ["| Severity | Rule | Location |", "|---|---|---|"]
+    for (rel, line, rule), severity in sorted(broad_findings.items()):
+        security.append(f"| {severity} | `{rule}` | `{rel}:{line}` |")
+else:
+    security.append("No matches were reported by these rule packs. This does not prove that the code is free of security vulnerabilities.")
+security += ["", "## Caveats", "", "Rule matches are triage candidates, not confirmed vulnerabilities. Validate each data flow and the surrounding application logic before assigning exploitability or applying fixes. Coverage is limited to candidate text files that could be extracted and decoded; binaries, database dumps and files over the scanner's read-size limit are excluded or reported as skipped in the database report. No live service or database was contacted, and no dynamic exploit tests were run.", ""]
+(OUT / "SECURITY_FINDINGS_REPORT.md").write_text("\n".join(security), encoding="utf-8")
+
 print(json.dumps({"scanned_files": len(files), "program_source_sql_files": code_file_count, "text_lines": text_lines, "connection_indicators": len(connections), "query_indicators": len(queries), "procedure_indicators": len(procedure_sites), "auth_adjacent_indicators": len(security_sites), "semgrep_matches": semgrep_count, "static_candidates": len(findings), "extensions": dict(source_suffix_counts)}, indent=2))

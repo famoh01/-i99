@@ -142,13 +142,26 @@ jobs:
           echo "$code" > "$RUNNER_TEMP/semgrep.exit"
           echo "Semgrep completed with exit code $code; matches are review candidates, not automatic proof of exploitability."
 
-      - name: Generate four audit reports
+      - name: Run broader Semgrep security audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          semgrep scan --config p/security-audit --config p/owasp-top-ten --json --quiet "$RUNNER_TEMP/audit-source" > "$RUNNER_TEMP/semgrep-broad.json" 2> "$RUNNER_TEMP/semgrep-broad.stderr"
+          code=$?
+          set -e
+          test -s "$RUNNER_TEMP/semgrep-broad.json"
+          echo "$code" > "$RUNNER_TEMP/semgrep-broad.exit"
+          echo "Broader Semgrep security packs completed with exit code $code. Matches are review candidates, not proof of exploitability."
+
+      - name: Generate audit reports
         shell: bash
         env:
           SOURCE_ROOT: ${{ runner.temp }}/audit-source
           REPORT_ROOT: ${{ runner.temp }}/audit-reports
           SEMGREP_JSON: ${{ runner.temp }}/semgrep.json
           SEMGREP_EXIT: ${{ runner.temp }}/semgrep.exit
+          BROAD_SEMGREP_JSON: ${{ runner.temp }}/semgrep-broad.json
         run: python .github/scripts/database_audit.py
 
       - name: Publish reports to unpublished draft release
@@ -160,6 +173,7 @@ jobs:
             "$RUNNER_TEMP/audit-reports/DATABASE_SECURITY_REPORT.md" \
             "$RUNNER_TEMP/audit-reports/VULNERABLE_QUERIES.csv" \
             "$RUNNER_TEMP/audit-reports/SECURITY_FIX_RECOMMENDATIONS.md" \
+            "$RUNNER_TEMP/audit-reports/SECURITY_FINDINGS_REPORT.md" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Publish sanitized audit status to branch
@@ -169,6 +183,7 @@ jobs:
           DB_REPORT_PATH: ${{ runner.temp }}/audit-reports/DATABASE_SECURITY_REPORT.md
           CSV_PATH: ${{ runner.temp }}/audit-reports/VULNERABLE_QUERIES.csv
           RECOMMENDATIONS_PATH: ${{ runner.temp }}/audit-reports/SECURITY_FIX_RECOMMENDATIONS.md
+          SECURITY_FINDINGS_PATH: ${{ runner.temp }}/audit-reports/SECURITY_FINDINGS_REPORT.md
         with:
           script: |
             const fs = require('fs');
@@ -177,6 +192,7 @@ jobs:
               ['security-reports/DATABASE_SECURITY_REPORT.md', process.env.DB_REPORT_PATH],
               ['security-reports/VULNERABLE_QUERIES.csv', process.env.CSV_PATH],
               ['security-reports/SECURITY_FIX_RECOMMENDATIONS.md', process.env.RECOMMENDATIONS_PATH],
+              ['security-reports/SECURITY_FINDINGS_REPORT.md', process.env.SECURITY_FINDINGS_PATH],
             ];
             const branch = context.ref.replace(/^refs\/heads\//, '');
             for (const [path, file] of paths) {
